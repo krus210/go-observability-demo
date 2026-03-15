@@ -1,0 +1,177 @@
+# =============================================================================
+# Стек наблюдаемости (Observability) для Go-сервиса
+# =============================================================================
+#
+# Общий бюджет RAM: ~1.2 ГБ — помещается на VPS с 4 ГБ с запасом на ОС.
+#
+# Архитектура:
+#   app (Go-сервис) --[expose :9091]--> Prometheus --[pull]--> опрашивает /metrics
+#   app (stdout JSON) --> Docker logs --> Promtail --[push]--> Loki
+#   Grafana читает из Prometheus и Loki — единый UI для метрик + логов.
+#
+# Почему pull-модель для метрик (Prometheus)?
+#   Приложение не знает о Prometheus. Если мониторинг упадёт,
+#   приложение продолжит работать. Не нужен SDK, не нужен push-конфиг —
+#   достаточно HTTP-эндпоинта.
+#
+# Почему push-модель для логов (Promtail → Loki)?
+#   Логи пишутся в stdout. Docker их перехватывает. Promtail читает
+#   логи Docker и пушит в Loki. Приложению вообще не нужно знать
+#   о Loki — ноль изменений в коде.
+# =============================================================================
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: obs_demo_app
+    restart: unless-stopped
+    # Go-сервисы легковесны — 128 МБ достаточно для single-instance
+    # HTTP-сервера. Основной бюджет RAM уходит на стек мониторинга.
+    mem_limit: 128m
+    mem_reservation: 64m
+    expose:
+      # Эндпоинт метрик на ОТДЕЛЬНОМ порту от приложения.
+      # Зачем? Prometheus опрашивает /metrics независимо от пользовательского трафика.
+      # Если бы порт приложения был публичным, любой мог бы получить доступ к /metrics.
+      # Отдельный порт позволяет использовать `expose` (только внутри Docker) вместо `ports`.
+      - "9091"
+    ports:
+      # HTTP API приложения — открыт на хосте для ручного тестирования.
+      - "8080:8080"
+    networks:
+      - app_network
+
+  # =========================
+  # Стек мониторинга
+  # =========================
+
+  loki:
+    image: grafana/loki:3.0.0
+    container_name: obs_demo_loki
+    restart: unless-stopped
+    # Loki индексирует только лейблы (service, level), НЕ полный текст логов.
+    # Поэтому он намного легче Elasticsearch/Splunk — 256 МБ достаточно.
+    mem_limit: 256m
+    mem_reservation: 128m
+    volumes:
+      - ./config/loki/loki-config.yaml:/etc/loki/local-config.yaml:ro
+      # Именованный volume для чанков логов — данные сохраняются при перезапуске контейнера.
+      - loki_data:/loki
+    command: -config.file=/etc/loki/local-config.yaml
+    networks:
+      - app_network
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:3100/ready || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  promtail:
+    image: grafana/promtail:3.0.0
+    container_name: obs_demo_promtail
+    restart: unless-stopped
+    # Promtail — легковесный агент для пересылки логов. Он только читает
+    # логи Docker и отправляет их в Loki. 64 МБ более чем достаточно.
+    mem_limit: 64m
+    mem_reservation: 32m
+    volumes:
+      - ./config/promtail/promtail-config.yaml:/etc/promtail/config.yaml:ro
+      # Docker socket даёт Promtail доступ к метаданным контейнеров и логам.
+      # Это включает Service Discovery — Promtail автоматически находит новые
+      # контейнеры без ручной настройки. Read-only для безопасности.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    command: -config.file=/etc/promtail/config.yaml
+    # Promtail должен дождаться готовности Loki перед отправкой логов.
+    depends_on:
+      loki:
+        condition: service_healthy
+    networks:
+      - app_network
+
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    container_name: obs_demo_prometheus
+    restart: unless-stopped
+    # Prometheus — самый "тяжёлый" по RAM. Он хранит 30 дней временных рядов
+    # в memory-mapped TSDB блоках. 512 МБ хватает для тысяч метрик.
+    mem_limit: 512m
+    mem_reservation: 256m
+    volumes:
+      - ./config/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # Именованный volume для TSDB — метрики сохраняются при перезапуске контейнера.
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      # 30 дней хранения — метрики компактны (только числа + timestamps),
+      # поэтому 30 дней обходятся дёшево по диску. Достаточно для анализа трендов за месяц.
+      - '--storage.tsdb.retention.time=30d'
+      # Включает эндпоинт /-/reload для применения изменений конфига без перезапуска.
+      - '--web.enable-lifecycle'
+    # `expose` (не `ports`) — к Prometheus обращается только Grafana внутри
+    # Docker-сети. Нет необходимости открывать его на хост.
+    expose:
+      - "9090"
+    networks:
+      - app_network
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:9090/-/healthy || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  grafana:
+    image: grafana/grafana:10.4.0
+    container_name: obs_demo_grafana
+    restart: unless-stopped
+    mem_limit: 256m
+    mem_reservation: 128m
+    environment:
+      # Креденшелы через переменные окружения с дефолтами — .env файл не нужен для демо.
+      # На проде уберите дефолты и задавайте через .env:
+      #   GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN}
+      #   GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD}
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      # Запрет самостоятельной регистрации — доступ к дашбордам только у админа.
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      # ─── Продакшен-hardening (раскомментируйте для прода) ───
+      # Защита от перебора пароля:
+      # GF_SECURITY_DISABLE_BRUTE_FORCE_LOGIN_PROTECTION: "false"
+      # Время жизни сессии — заставляет переавторизоваться:
+      # GF_SECURITY_LOGIN_REMEMBER_DAYS: "7"
+      # GF_AUTH_LOGIN_MAXIMUM_INACTIVE_LIFETIME_DURATION: "7d"
+      # GF_AUTH_LOGIN_MAXIMUM_LIFETIME_DURATION: "30d"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      # Provisioning: Grafana автоматически настраивает datasources и дашборды
+      # из этих файлов при старте. Не нужно ничего настраивать вручную в UI.
+      # Дашборды версионируются в git — воспроизводимые деплои.
+      - ./config/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./config/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    # Grafana — единственный UI, открытый на хосте на порту 3000.
+    ports:
+      - "3000:3000"
+    # Ждём готовности обоих источников данных перед стартом.
+    depends_on:
+      prometheus:
+        condition: service_healthy
+      loki:
+        condition: service_healthy
+    networks:
+      - app_network
+
+# Именованные volumes сохраняют данные между циклами `docker-compose down` / `up`.
+# Используйте `docker-compose down -v` чтобы удалить все данные и начать с чистого листа.
+volumes:
+  loki_data:
+  prometheus_data:
+  grafana_data:
+
+# Единая bridge-сеть — все сервисы общаются по имени контейнера
+# (Docker DNS). Фиксированные IP не нужны для демо.
+networks:
+  app_network:
+    driver: bridge
